@@ -12,23 +12,28 @@
   * 仅部分最优方案剔除的记录（可选剔除）；
   * 所有最优方案都保留的记录（必留，辅助输出）。
 
+按实际刷卡分厅组
+================
+只有本批真实刷卡中同时触及两个展厅的记录，才会把这两个厅并入同一厅组；只与
+OUT 往来的厅不会通过 OUT 与其它厅相连。互不相连的厅组分别做低维 DP，最后再把
+各组的最优决策按原流水位置合并。
+
+分组 DP 仍遍历完整的全局刷卡边界：属于其它厅组的记录在本组中是“状态不变”的
+空步骤。因此，某厅在另一组的一笔刷卡之后接受清点时，仍在原来的 ``after_record``
+边界被检查，不会因为压缩了本组记录而错位。
+
 算法
 ====
-按刷卡次序分层做 0/1 DP，状态是各厅当前人数。
+每个厅组内按全局刷卡次序分层做 0/1 DP，状态是该组各厅当前人数。
 
 * 前向 ``F[i][state]``：处理完前 i 笔（i 取 0..n）后处于 state 时，最多保留几笔。
-* 后向 ``B[i][state]``：处理完前 i 笔后处于 state，到序列结束最多还能保留几笔
+* 后向 ``B[i][state]``：处理完前 i 笔后处于 state 时，到末尾最多还能保留几笔
   （含全部点数约束）。
-* 对第 i+1 笔记录（delta 为其人数增量）：
-  - 能出现在某个最优方案中（保留），当且仅当存在合法转移
-    state -> state+delta（非负、第 i+1 边界点数通过），使
-    ``F[i][state] + 1 + B[i+1][state+delta] == best``；
-  - 能被某个最优方案剔除，当且仅当存在 state（第 i+1 边界点数通过）使
-    ``F[i][state] + B[i+1][state] == best``。
-  注意剔除分支的后缀值必须取 ``B[i+1]`` 而非 ``B[i]``（后者已含本笔决策）。
+* 对第 i+1 笔组内记录分别判断它能否被某个最优方案**保留**或**剔除**。
 
 人数有界：每笔最多让一个厅 +/-1，因此任何状态相对初值的偏移都在 [-n, n]，
-状态空间完全可控（n <= 40，厅数 <= 3）。
+状态空间完全可控（n <= 40，厅数 <= 3）。分组后，多个只与 OUT 往来的厅不再
+产生笛卡尔积状态。
 """
 
 from __future__ import annotations
@@ -37,6 +42,10 @@ from dataclasses import dataclass
 from typing import Optional
 
 OUT = "OUT"
+
+CATEGORY_ALWAYS_REMOVED = "always_removed"
+CATEGORY_OPTIONAL_REMOVED = "optional_removed"
+CATEGORY_ALWAYS_KEPT = "always_kept"
 
 
 class ProblemError(ValueError):
@@ -161,6 +170,13 @@ def _add_delta(state: tuple[int, ...], delta: tuple[int, ...]) -> tuple[int, ...
 
 
 def solve(payload: dict) -> dict:
+    """保持原有 ``/solve`` 返回结构的入口。"""
+    response, _stats = solve_with_stats(payload)
+    return response
+
+
+def solve_with_stats(payload: dict) -> tuple[dict, dict]:
+    """求解并额外返回分组/DP 层数统计，供性能对比与测试使用。"""
     data = build_input(payload)
     n = len(data.deltas)
     hall_index = {h: i for i, h in enumerate(data.halls)}
@@ -173,165 +189,104 @@ def solve(payload: dict) -> dict:
         }
         for hc in data.headcounts
     ]
-    boundary = _boundary_spec(indexed_hc, n)
     start = tuple(data.initial[h] for h in data.halls)
 
-    # ---------- 前向 DP ----------
-    # F[i]：第 i 笔之后的状态 -> 到此最多保留笔数。F[0] 为初始边界。
-    F: list[dict[tuple[int, ...], int]] = [dict() for _ in range(n + 1)]
-    if _passes(start, boundary[0]):
-        F[0][start] = 0
-    else:
-        failed_list = _hcs_at(indexed_hc, 0)
-        detail = ", ".join(f"{x['hall']}={x['count']}" for x in failed_list)
-        return {
-            "feasible": False,
-            "total_records": n,
-            "failed_headcount": failed_list[0],
-            "failed_headcounts_at_boundary": failed_list,
-            "message": (
-                f"第 {failed_list[0]['ordinal']} 次人工点数"
-                f"（开门前/第 0 笔刷卡后清点 {detail}）"
-                "与起始人数冲突，从该次点数起无法同时对上"
-            ),
+    group_indices, hall_group, record_group = _partition_by_actual_swipes(
+        data, hall_index
+    )
+
+    labels_by_position: list[Optional[str]] = [None] * n
+    kept_by_position = [False] * n
+    group_stats: list[dict] = []
+    group_best: list[Optional[int]] = []
+    failed_boundaries: list[int] = []
+
+    for gid, halls_in_group in enumerate(group_indices):
+        group_hcs = []
+        local_index = {
+            global_hi: local_hi
+            for local_hi, global_hi in enumerate(halls_in_group)
         }
+        for hc in indexed_hc:
+            global_hi = hc["hall_index"]
+            if hall_group[global_hi] == gid:
+                group_hcs.append({**hc, "hall_index": local_index[global_hi]})
 
-    earliest_failed: Optional[int] = None
-    for i in range(n):
-        delta = data.deltas[i]
-        nxt: dict[tuple[int, ...], int] = {}
-        for state, kept in F[i].items():
-            # 剔除本笔：状态不变
-            cand = nxt.get(state)
-            if cand is None or kept > cand:
-                nxt[state] = kept
-            # 保留本笔：出发点厅不能变负（所有 -1 都落在源厅）
-            new_state = _add_delta(state, delta)
-            if all(v >= 0 for v in new_state):
-                cand = nxt.get(new_state)
-                if cand is None or kept + 1 > cand:
-                    nxt[new_state] = kept + 1
-        # 施加本笔之后的边界点数
-        required = boundary[i + 1]
-        if required:
-            nxt = {s: k for s, k in nxt.items() if _passes(s, required)}
-            if not nxt and earliest_failed is None:
-                earliest_failed = i + 1
-        F[i + 1] = nxt
+        boundary = _boundary_spec(group_hcs, n)
+        group_start = tuple(start[hi] for hi in halls_in_group)
+        active = [record_group[i] == gid for i in range(n)]
+        deltas = [
+            tuple(data.deltas[i][hi] for hi in halls_in_group)
+            if active[i]
+            else tuple(0 for _ in halls_in_group)
+            for i in range(n)
+        ]
 
-    if not F[n]:
-        if earliest_failed is None:  # 理论上不会发生，留作防御
-            return {
-                "feasible": False,
-                "total_records": n,
-                "failed_headcount": None,
-                "failed_headcounts_at_boundary": None,
-                "message": "无可行方案",
+        result = _solve_group(n, group_start, deltas, active, boundary)
+        group_stats.append(
+            {
+                "halls": [data.halls[hi] for hi in halls_in_group],
+                "active_records": sum(active),
+                **result["stats"],
             }
-        failed_list = _hcs_at(indexed_hc, earliest_failed)
-        first = failed_list[0]
-        detail = ", ".join(
-            f"第 {x['ordinal']} 次 {x['hall']}={x['count']}" for x in failed_list
         )
-        return {
-            "feasible": False,
-            "total_records": n,
-            "failed_headcount": first,
-            "failed_headcounts_at_boundary": failed_list,
-            "message": (
-                f"第 {first['ordinal']} 次人工点数起无法同时对上"
-                f"（第 {first['after_record']} 笔刷卡后的清点：{detail}）"
-            ),
-        }
 
-    best = max(F[n].values())
+        if result["failed_boundary"] is not None:
+            failed_boundaries.append(result["failed_boundary"])
+            group_best.append(None)
+            continue
 
-    # ---------- 后向 DP ----------
-    # B[i][state]：第 i 笔之后处于 state，到序列结束最多还能保留几笔。
-    B: list[dict[tuple[int, ...], int]] = [dict() for _ in range(n + 1)]
-    for state, kept in F[n].items():
-        B[n][state] = 0
-    for i in range(n - 1, -1, -1):
-        delta = data.deltas[i]
-        required = boundary[i + 1]
-        bi: dict[tuple[int, ...], int] = {}
-        # 本层状态来自 F[i]（已通过 boundary[i]），其决定后的状态必须通过 boundary[i+1]
-        for state in F[i]:
-            best_suffix: Optional[int] = None
-            # 剔除第 i+1 笔
-            if _passes(state, required) and state in B[i + 1]:
-                best_suffix = B[i + 1][state]
-            # 保留第 i+1 笔
-            new_state = _add_delta(state, delta)
-            if all(v >= 0 for v in new_state) and _passes(new_state, required):
-                cand = B[i + 1].get(new_state)
-                if cand is not None:
-                    v = cand + 1
-                    if best_suffix is None or v > best_suffix:
-                        best_suffix = v
-            if best_suffix is not None:
-                bi[state] = best_suffix
-        B[i] = bi
+        group_best.append(result["best"])
+        for i in range(n):
+            if active[i]:
+                labels_by_position[i] = result["labels"][i]
+                kept_by_position[i] = result["kept"][i]
 
-    # ---------- 逐笔分类 ----------
+    stats = {
+        "hall_count": len(data.halls),
+        "group_count": len(group_indices),
+        "groups": group_stats,
+        "forward_state_layers": sum(
+            g["forward_state_layers"] for g in group_stats
+        ),
+        "backward_state_layers": sum(
+            g["backward_state_layers"] for g in group_stats
+        ),
+        "max_forward_layer_states": max(
+            (g["max_forward_layer_states"] for g in group_stats), default=0
+        ),
+    }
+
+    if failed_boundaries:
+        boundary_idx = min(failed_boundaries)
+        return _failure_response(indexed_hc, n, boundary_idx), stats
+
+    best = sum(v for v in group_best if v is not None)
     always_removed, optional_removed, always_kept = [], [], []
-    for i in range(n):  # 第 i+1 笔
-        rid = data.record_ids[i]
-        delta = data.deltas[i]
-        required = boundary[i + 1]
-        retainable = False
-        removable = False
-        for state, kept in F[i].items():
-            # 该记录能否进入某个最优方案（保留）
-            new_state = _add_delta(state, delta)
-            if (
-                all(v >= 0 for v in new_state)
-                and _passes(new_state, required)
-                and B[i + 1].get(new_state) is not None
-                and kept + 1 + B[i + 1][new_state] == best
-            ):
-                retainable = True
-            # 该记录能否在某个最优方案中被剔除
-            # 剔除后状态不变，对应后缀最优值在 B[i+1]（B[i] 已含本笔决策，不可用）
-            if (
-                _passes(state, required)
-                and B[i + 1].get(state) is not None
-                and kept + B[i + 1][state] == best
-            ):
-                removable = True
-            if retainable and removable:
-                break
-        if not retainable:
-            always_removed.append(rid)
-        elif removable:
-            optional_removed.append(rid)
-        else:
-            always_kept.append(rid)
-
-    # ---------- 构造一份具体最优方案（贪心：能留就留）----------
     chosen_kept, chosen_removed = [], []
-    state = start
+
     for i in range(n):
         rid = data.record_ids[i]
-        delta = data.deltas[i]
-        required = boundary[i + 1]
-        new_state = _add_delta(state, delta)
-        if (
-            all(v >= 0 for v in new_state)
-            and _passes(new_state, required)
-            and B[i + 1].get(new_state) is not None
-            and F[i][state] + 1 + B[i + 1][new_state] == best
-        ):
+        category = labels_by_position[i]
+        if category == CATEGORY_ALWAYS_REMOVED:
+            always_removed.append(rid)
+        elif category == CATEGORY_OPTIONAL_REMOVED:
+            optional_removed.append(rid)
+        elif category == CATEGORY_ALWAYS_KEPT:
+            always_kept.append(rid)
+        else:  # pragma: no cover - 每条记录都必须属于一个厅组
+            raise RuntimeError(f"记录 {rid} 未得到分类")
+
+        if kept_by_position[i]:
             chosen_kept.append(rid)
-            state = new_state
         else:
             chosen_removed.append(rid)
-            # 剔除后状态不变；它必能通过边界，否则该 state 不会出现在 F[i+1]
-    # 校验构造结果
-    assert len(chosen_kept) == best and len(chosen_removed) == n - best
-    _verify_plan(data, start, chosen_kept, boundary)
 
-    return {
+    assert len(chosen_kept) == best
+    assert len(chosen_removed) == n - best
+    _verify_plan(data, start, chosen_kept, _boundary_spec(indexed_hc, n))
+
+    response = {
         "feasible": True,
         "total_records": n,
         "max_kept": best,
@@ -343,6 +298,303 @@ def solve(payload: dict) -> dict:
             "kept": chosen_kept,
             "removed": chosen_removed,
         },
+    }
+    return response, stats
+
+
+def _partition_by_actual_swipes(
+    data: SolveInput, hall_index: dict[str, int]
+) -> tuple[tuple[tuple[int, ...], ...], list[int], list[int]]:
+    """按本批真实刷卡构造并查集厅组。
+
+    只有一笔刷卡的 from/to 都是展厅时才 union 两厅；OUT 不参与 union，因此
+    不会把两个只分别与 OUT 往来的厅连起来。
+    """
+    hall_count = len(data.halls)
+    parent = list(range(hall_count))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for frm, to in data.directions:
+        if frm != OUT and to != OUT:
+            union(hall_index[frm], hall_index[to])
+
+    grouped: dict[int, list[int]] = {}
+    for hi in range(hall_count):
+        grouped.setdefault(find(hi), []).append(hi)
+    group_indices = tuple(
+        tuple(his) for his in sorted(grouped.values(), key=lambda his: his[0])
+    )
+
+    hall_group = [-1] * hall_count
+    for gid, his in enumerate(group_indices):
+        for hi in his:
+            hall_group[hi] = gid
+
+    record_group: list[int] = []
+    for frm, to in data.directions:
+        if frm != OUT:
+            gid = hall_group[hall_index[frm]]
+            if to != OUT:
+                # 真实跨厅刷卡已经 union；此断言同时防止未来分区逻辑误改。
+                assert gid == hall_group[hall_index[to]]
+        elif to != OUT:
+            gid = hall_group[hall_index[to]]
+        else:  # pragma: no cover - 校验阶段已禁止 OUT-OUT 同门
+            raise ProblemError("存在 OUT 到 OUT 的无效刷卡")
+        record_group.append(gid)
+
+    return group_indices, hall_group, record_group
+
+
+def _solve_group(
+    n: int,
+    start: tuple[int, ...],
+    deltas: list[tuple[int, ...]],
+    active: list[bool],
+    boundary: list[dict[int, int]],
+) -> dict:
+    """对一个互不相连的厅组执行前后向 DP。
+
+    ``active[i] is False`` 表示第 i 笔全局刷卡属于其它厅组：本组人数不变，
+    但仍会施加 ``boundary[i+1]``，以保留原流水位置上的清点约束。
+    """
+    # ---------- 前向 DP ----------
+    F: list[dict[tuple[int, ...], int]] = [dict() for _ in range(n + 1)]
+    if _passes(start, boundary[0]):
+        F[0][start] = 0
+    else:
+        return _group_failure(0, F, [dict() for _ in range(n + 1)])
+
+    earliest_failed: Optional[int] = None
+    for i in range(n):
+        if not active[i]:
+            # 其它厅组的刷卡不改变本组状态；无边界裁剪时直接复用映射，避免
+            # 复制一份完全相同的状态层。
+            nxt = F[i]
+            required = boundary[i + 1]
+            if required:
+                nxt = {s: k for s, k in nxt.items() if _passes(s, required)}
+            F[i + 1] = nxt
+            if required and not nxt:
+                earliest_failed = i + 1
+                break
+            continue
+
+        delta = deltas[i]
+        nxt_active: dict[tuple[int, ...], int] = {}
+        for state, kept in F[i].items():
+            # 剔除本笔：状态不变
+            cand = nxt_active.get(state)
+            if cand is None or kept > cand:
+                nxt_active[state] = kept
+            # 保留本笔：出发点厅不能变负（所有 -1 都落在源厅）
+            new_state = _add_delta(state, delta)
+            if all(v >= 0 for v in new_state):
+                cand = nxt_active.get(new_state)
+                if cand is None or kept + 1 > cand:
+                    nxt_active[new_state] = kept + 1
+
+        required = boundary[i + 1]
+        if required:
+            nxt_active = {
+                s: k for s, k in nxt_active.items() if _passes(s, required)
+            }
+        F[i + 1] = nxt_active
+        if required and not nxt_active:
+            earliest_failed = i + 1
+            break
+
+    empty_forward = earliest_failed is not None or not F[n]
+    if empty_forward:
+        if earliest_failed is None:  # 防御：正常空层只会由边界裁剪产生
+            earliest_failed = next(
+                (i for i in range(n + 1) if not F[i]), n
+            )
+        return _group_failure(earliest_failed, F, None)
+
+    best = max(F[n].values())
+
+    # ---------- 后向 DP ----------
+    B: list[dict[tuple[int, ...], int]] = [dict() for _ in range(n + 1)]
+    for state in F[n]:
+        B[n][state] = 0
+
+    for i in range(n - 1, -1, -1):
+        if not active[i]:
+            # 状态不变。B[i+1] 的键来自 F[i+1]，已经通过 boundary[i+1]；
+            # 若该边界有点数，前向 F[i+1] 已完成裁剪。
+            B[i] = B[i + 1]
+            continue
+
+        delta = deltas[i]
+        required = boundary[i + 1]
+        bi: dict[tuple[int, ...], int] = {}
+        for state in F[i]:
+            best_suffix: Optional[int] = None
+            # 剔除第 i+1 笔
+            if _passes(state, required) and state in B[i + 1]:
+                best_suffix = B[i + 1][state]
+            # 保留第 i+1 笔
+            new_state = _add_delta(state, delta)
+            if all(v >= 0 for v in new_state) and _passes(new_state, required):
+                cand = B[i + 1].get(new_state)
+                if cand is not None:
+                    value = cand + 1
+                    if best_suffix is None or value > best_suffix:
+                        best_suffix = value
+            if best_suffix is not None:
+                bi[state] = best_suffix
+        B[i] = bi
+
+    # ---------- 逐笔分类 ----------
+    labels: list[Optional[str]] = [None] * n
+    for i in range(n):
+        if not active[i]:
+            continue
+
+        delta = deltas[i]
+        required = boundary[i + 1]
+        retainable = False
+        removable = False
+        for state, kept in F[i].items():
+            new_state = _add_delta(state, delta)
+            if (
+                all(v >= 0 for v in new_state)
+                and _passes(new_state, required)
+                and B[i + 1].get(new_state) is not None
+                and kept + 1 + B[i + 1][new_state] == best
+            ):
+                retainable = True
+
+            if (
+                _passes(state, required)
+                and B[i + 1].get(state) is not None
+                and kept + B[i + 1][state] == best
+            ):
+                removable = True
+
+            if retainable and removable:
+                break
+
+        if not retainable:
+            labels[i] = CATEGORY_ALWAYS_REMOVED
+        elif removable:
+            labels[i] = CATEGORY_OPTIONAL_REMOVED
+        else:
+            labels[i] = CATEGORY_ALWAYS_KEPT
+
+    # ---------- 构造组内示例最优方案（贪心：能留就留）----------
+    kept_flags = [False] * n
+    state = start
+    for i in range(n):
+        required = boundary[i + 1]
+        if not active[i]:
+            # 其它组记录不改变状态；可行 DP 保证该状态通过此处清点。
+            assert _passes(state, required)
+            assert state in F[i + 1]
+            continue
+
+        delta = deltas[i]
+        new_state = _add_delta(state, delta)
+        kept_to_here = F[i].get(state)
+        if (
+            kept_to_here is not None
+            and all(v >= 0 for v in new_state)
+            and _passes(new_state, required)
+            and B[i + 1].get(new_state) is not None
+            and kept_to_here + 1 + B[i + 1][new_state] == best
+        ):
+            kept_flags[i] = True
+            state = new_state
+        else:
+            kept_flags[i] = False
+            # 剔除后状态不变；它必能通过边界，否则该 state 不会出现在 F[i+1]。
+            assert _passes(state, required)
+            assert B[i + 1].get(state) is not None
+
+    stats = {
+        "forward_state_layers": sum(len(layer) for layer in F),
+        "backward_state_layers": sum(len(layer) for layer in B),
+        "max_forward_layer_states": max(len(layer) for layer in F),
+        "max_backward_layer_states": max(len(layer) for layer in B),
+    }
+    return {
+        "failed_boundary": None,
+        "best": best,
+        "labels": labels,
+        "kept": kept_flags,
+        "stats": stats,
+    }
+
+
+def _group_failure(
+    boundary_idx: int,
+    F: list[dict[tuple[int, ...], int]],
+    B: Optional[list[dict[tuple[int, ...], int]]],
+) -> dict:
+    """构造厅组失败结果；失败时不运行后向 DP。"""
+    return {
+        "failed_boundary": boundary_idx,
+        "best": None,
+        "labels": [],
+        "kept": [],
+        "stats": {
+            "forward_state_layers": sum(len(layer) for layer in F),
+            "backward_state_layers": sum(len(layer) for layer in (B or [])),
+            "max_forward_layer_states": max(
+                (len(layer) for layer in F), default=0
+            ),
+            "max_backward_layer_states": 0,
+        },
+    }
+
+
+def _failure_response(
+    indexed_hc: list[dict], n: int, boundary_idx: int
+) -> dict:
+    failed_list = _hcs_at(indexed_hc, boundary_idx)
+    if not failed_list:  # pragma: no cover - 防御性回执
+        return {
+            "feasible": False,
+            "total_records": n,
+            "failed_headcount": None,
+            "failed_headcounts_at_boundary": [],
+            "message": "无可行方案",
+        }
+
+    first = failed_list[0]
+    if boundary_idx == 0:
+        detail = ", ".join(f"{x['hall']}={x['count']}" for x in failed_list)
+        message = (
+            f"第 {first['ordinal']} 次人工点数"
+            f"（开门前/第 0 笔刷卡后清点 {detail}）"
+            "与起始人数冲突，从该次点数起无法同时对上"
+        )
+    else:
+        detail = ", ".join(
+            f"第 {x['ordinal']} 次 {x['hall']}={x['count']}" for x in failed_list
+        )
+        message = (
+            f"第 {first['ordinal']} 次人工点数起无法同时对上"
+            f"（第 {first['after_record']} 笔刷卡后的清点：{detail}）"
+        )
+
+    return {
+        "feasible": False,
+        "total_records": n,
+        "failed_headcount": first,
+        "failed_headcounts_at_boundary": failed_list,
+        "message": message,
     }
 
 

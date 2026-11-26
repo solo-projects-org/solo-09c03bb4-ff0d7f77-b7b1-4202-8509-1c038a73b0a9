@@ -3,7 +3,7 @@
 set -euo pipefail
 BASE="${BASE:-http://127.0.0.1:8000}"
 
-for f in examples/01_basic.json examples/02_tie_optimal.json examples/03_infeasible.json; do
+for f in examples/01_basic.json examples/02_tie_optimal.json examples/03_infeasible.json examples/04_independent_halls.json examples/05_group_infeasible.json; do
   echo "=== POST $f ==="
   curl -sS -X POST "$BASE/solve" \
     -H "Content-Type: application/json" \

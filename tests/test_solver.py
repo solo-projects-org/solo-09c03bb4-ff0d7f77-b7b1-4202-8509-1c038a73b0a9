@@ -7,7 +7,7 @@ import random
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.solver import OUT, solve
+from app.solver import OUT, solve, solve_with_stats
 from tests.brute import brute_force
 
 client = TestClient(app)
@@ -414,6 +414,147 @@ def test_two_halls_headcount_same_boundary_both_must_hold():
     failed_at_boundary = r2["failed_headcounts_at_boundary"]
     assert [x["ordinal"] for x in failed_at_boundary] == [1, 2]
     assert [x["hall"] for x in failed_at_boundary] == ["A", "B"]
+
+
+# ---------- 按实际刷卡划分厅组 ----------
+def test_partition_uses_only_actual_swipes_not_doors_or_out():
+    payload = {
+        "halls": ["A", "B", "C"],
+        "initial": {"A": 0, "B": 0, "C": 0},
+        "doors": [
+            {"name": "DA", "connects": [OUT, "A"]},
+            {"name": "DB", "connects": [OUT, "B"]},
+            {"name": "DC", "connects": [OUT, "C"]},
+            # 门虽然连接 A/B，但本批没有任何 A<->B 刷卡，不能因此并组。
+            {"name": "DAB", "connects": ["A", "B"]},
+        ],
+        "records": [
+            {"id": "a", "door": "DA", "from": OUT, "to": "A"},
+            {"id": "b", "door": "DB", "from": OUT, "to": "B"},
+            {"id": "c", "door": "DC", "from": OUT, "to": "C"},
+        ],
+        "headcounts": [],
+    }
+    result, stats = solve_with_stats(payload)
+    assert result["feasible"]
+    assert stats["group_count"] == 3
+    assert [g["halls"] for g in stats["groups"]] == [["A"], ["B"], ["C"]]
+    assert [g["active_records"] for g in stats["groups"]] == [1, 1, 1]
+
+
+def test_actual_hall_to_hall_swipe_joins_only_those_halls():
+    payload = {
+        "halls": ["A", "B", "C"],
+        "initial": {"A": 1, "B": 0, "C": 0},
+        "doors": [
+            {"name": "DAB", "connects": ["A", "B"]},
+            {"name": "DC", "connects": [OUT, "C"]},
+        ],
+        "records": [
+            {"id": "ab", "door": "DAB", "from": "A", "to": "B"},
+            {"id": "c", "door": "DC", "from": OUT, "to": "C"},
+        ],
+        "headcounts": [],
+    }
+    result, stats = solve_with_stats(payload)
+    assert result["feasible"]
+    assert stats["group_count"] == 2
+    assert [g["halls"] for g in stats["groups"]] == [["A", "B"], ["C"]]
+    assert stats["groups"][0]["active_records"] == 1
+
+
+def test_independent_groups_are_summed_and_original_order_kept():
+    payload = {
+        "halls": ["A", "B"],
+        "initial": {"A": 1, "B": 1},
+        "doors": [
+            {"name": "DA", "connects": [OUT, "A"]},
+            {"name": "DB", "connects": [OUT, "B"]},
+        ],
+        "records": [
+            {"id": "a1", "door": "DA", "from": "A", "to": OUT},
+            {"id": "b1", "door": "DB", "from": "B", "to": OUT},
+            {"id": "a2", "door": "DA", "from": "A", "to": OUT},
+            {"id": "b2", "door": "DB", "from": "B", "to": OUT},
+        ],
+        "headcounts": [
+            {"after_record": 4, "hall": "A", "count": 0},
+            {"after_record": 4, "hall": "B", "count": 0},
+        ],
+    }
+    result = solve(payload)
+    brute = brute_force(payload)
+    _assert_matches_brute(result, brute)
+    assert result["max_kept"] == 2
+    assert result["min_removed"] == 2
+    # 每组两笔外出只能留一笔；组间独立，所以四笔在全局最优解中均可选可剔。
+    assert result["always_removed"] == []
+    assert result["always_kept"] == []
+    assert result["optional_removed"] == ["a1", "b1", "a2", "b2"]
+    plan = result["example_optimal_plan"]
+    assert len(plan["kept"]) == 2 and len(plan["removed"]) == 2
+    # 两个列表各自仍按原流水位置排列。
+    assert plan["removed"] == [rid for rid in ["a1", "b1", "a2", "b2"] if rid in plan["removed"]]
+
+
+def test_headcount_after_other_group_swipe_uses_global_boundary():
+    payload = {
+        "halls": ["A", "B"],
+        "initial": {"A": 1, "B": 0},
+        "doors": [
+            {"name": "DA", "connects": [OUT, "A"]},
+            {"name": "DB", "connects": [OUT, "B"]},
+        ],
+        "records": [
+            {"id": "a-out", "door": "DA", "from": "A", "to": OUT},
+            {"id": "b-in", "door": "DB", "from": OUT, "to": "B"},
+        ],
+        # 第 2 笔是 B 组刷卡，但 A 的清点位于全局第 2 笔后；它强制保留 a-out。
+        "headcounts": [{"after_record": 2, "hall": "A", "count": 0}],
+    }
+    result = solve(payload)
+    assert result["feasible"]
+    assert result["always_kept"] == ["a-out", "b-in"]
+    _assert_matches_brute(result, brute_force(payload))
+
+    # 先在第 1 笔后要求 A=0（强制保留 a-out），再在 B 组刷卡后的全局第 2 笔
+    # 要求 A=1。第 2 笔不改 A，因此最早只能在全局第 2 笔边界失败。
+    payload["headcounts"] = [
+        {"after_record": 1, "hall": "A", "count": 0},
+        {"after_record": 2, "hall": "A", "count": 1},
+    ]
+    bad = solve(payload)
+    assert not bad["feasible"]
+    assert bad["failed_headcount"]["ordinal"] == 2
+    assert bad["failed_headcount"]["after_record"] == 2
+
+
+def test_cross_group_failure_uses_global_earliest_and_original_order():
+    payload = {
+        "halls": ["A", "B"],
+        "initial": {"A": 0, "B": 0},
+        "doors": [
+            {"name": "DA", "connects": [OUT, "A"]},
+            {"name": "DB", "connects": [OUT, "B"]},
+        ],
+        "records": [
+            {"id": "a-in", "door": "DA", "from": OUT, "to": "A"},
+            {"id": "b-in", "door": "DB", "from": OUT, "to": "B"},
+            {"id": "a-out", "door": "DA", "from": "A", "to": OUT},
+        ],
+        "headcounts": [
+            # 原清点表顺序故意先 B 后 A；二者都在全局第 2 笔后。
+            {"after_record": 2, "hall": "B", "count": 99},
+            {"after_record": 2, "hall": "A", "count": 1},
+            {"after_record": 3, "hall": "A", "count": 99},
+        ],
+    }
+    result = solve(payload)
+    assert not result["feasible"]
+    assert result["failed_headcount"]["ordinal"] == 1
+    assert result["failed_headcount"]["after_record"] == 2
+    assert [x["ordinal"] for x in result["failed_headcounts_at_boundary"]] == [1, 2]
+    assert [x["hall"] for x in result["failed_headcounts_at_boundary"]] == ["B", "A"]
 
 
 # ---------- 输入合法性 ----------
